@@ -13,15 +13,17 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 DCS_FILES_URL = "https://files.digitalcombatsimulator.com/en/files/"
 APPLICATION_ID = 0x44534357
-SCHEMA_VERSION = 2
+TITLE_SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 MAX_LISTING_TITLE_LENGTH = 320
 MAX_QUERY_LENGTH = 160
 MAX_CATEGORY_LENGTH = 60
+MAX_AIRCRAFT_LENGTH = 100
 MAX_TERMS = 24
 MAX_PAGE_SIZE = 25
 MAX_OFFSET = 100_000
@@ -40,6 +42,15 @@ EVIDENCE = {
     "Previously indexed": "Previously indexed",
     "Seen in official directory snapshot": "Seen in official directory snapshot",
 }
+AIRCRAFT_ALIASES = {
+    "a-10c": "A-10C Warthog",
+    "a-10c ii": "A-10C II Tank Killer",
+    "f-16c": "F-16C Viper",
+    "ixcw": "Spitfire LF Mk. IXCW",  # Short second tag in the source's Spitfire compound label.
+    "p-51d": "P-51D Mustang",
+    "uh-1h": "UH-1H Huey",
+}
+NON_AIRCRAFT_TAGS = {"camera", "general dcs use", "vehicle"}
 DIRECTORY_TABLE_COLUMNS = {
     "listings": ("file_id", "category", "evidence", "last_seen"),
     "coverage": ("id", "indexed_listings", "latest_snapshot", "revision"),
@@ -63,8 +74,25 @@ SCHEMA = f"""
         file_id INTEGER PRIMARY KEY REFERENCES listings(file_id),
         title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND {MAX_LISTING_TITLE_LENGTH})
     ) STRICT;
+    CREATE TABLE listing_details(
+        file_id INTEGER PRIMARY KEY REFERENCES listings(file_id),
+        posted TEXT,
+        aircraft TEXT CHECK(aircraft IS NULL OR length(aircraft) BETWEEN 1 AND {MAX_AIRCRAFT_LENGTH * 4})
+    ) STRICT;
+    CREATE TABLE listing_aircraft(
+        aircraft TEXT NOT NULL COLLATE NOCASE CHECK(length(aircraft) BETWEEN 1 AND {MAX_AIRCRAFT_LENGTH}),
+        file_id INTEGER NOT NULL REFERENCES listings(file_id),
+        PRIMARY KEY (aircraft, file_id)
+    ) STRICT, WITHOUT ROWID;
     CREATE VIRTUAL TABLE listing_search USING fts5(title, category, aircraft, map_name, content='');
 """
+DirectorySort = Literal["relevance", "newest", "oldest", "type", "aircraft"]
+SORT_COLUMNS = {
+    "newest": "listing_details.posted DESC NULLS LAST",
+    "oldest": "listing_details.posted ASC NULLS LAST",
+    "type": "listings.category ASC",
+    "aircraft": "listing_details.aircraft COLLATE NOCASE ASC NULLS LAST",
+}
 
 
 class DirectoryUnavailable(RuntimeError):
@@ -97,6 +125,29 @@ class DirectoryResult(BaseModel):
 class DirectoryLookupResult(BaseModel):
     coverage: DirectoryCoverage
     listing: DirectoryListing | None
+
+
+class WebDirectoryFilters(BaseModel):
+    query: str = Field(default="", max_length=MAX_QUERY_LENGTH)
+    category: str = Field(default="", max_length=MAX_CATEGORY_LENGTH)
+    offset: int = Field(default=0, ge=0, le=MAX_OFFSET)
+    limit: int = Field(default=25, ge=1, le=MAX_PAGE_SIZE)
+    aircraft: str = Field(default="", max_length=MAX_AIRCRAFT_LENGTH)
+    posted_from: str = Field(default="", max_length=10)
+    posted_to: str = Field(default="", max_length=10)
+    sort: DirectorySort = "relevance"
+
+
+class WebDirectoryListing(DirectoryListing):
+    title: str | None = None
+    posted: str | None = None
+    aircraft: str | None = None
+
+
+class WebDirectoryResult(DirectoryResult):
+    listings: list[WebDirectoryListing]
+    aircraft_options: list[str]
+    filter_metadata_available: bool
 
 
 @contextmanager
@@ -141,6 +192,79 @@ def search_expression(query: str) -> str | None:
     return " AND ".join(f'"{clause}"' for clause in clauses) or None
 
 
+def aircraft_name(tag: str) -> str:
+    tag = unicodedata.normalize("NFC", " ".join(tag.split()))
+    return AIRCRAFT_ALIASES.get(tag.casefold(), tag)
+
+
+def aircraft_tags(label: str) -> tuple[str, ...]:
+    tags = tuple(aircraft_name(part) for part in label.strip().split(" / "))
+    unique = {tag.casefold(): tag for tag in tags if tag and tag.casefold() not in NON_AIRCRAFT_TAGS}
+    return tuple(unique.values())
+
+
+def query_page(
+    database: sqlite3.Connection,
+    filters: WebDirectoryFilters,
+    *,
+    file_id: str | None = None,
+    web_version: int = 0,
+) -> tuple[int, list[sqlite3.Row]]:
+    query = filters.query.strip()
+    expression = search_expression(query) if file_id is None else None
+    if query and file_id is None and not expression:
+        return 0, []
+
+    table = "listings"
+    columns = "listings.file_id, listings.category, listings.evidence, listings.last_seen"
+    predicates = []
+    parameters = []
+    order = ["listings.file_id DESC"]
+    if web_version >= TITLE_SCHEMA_VERSION:
+        table += " LEFT JOIN listing_titles USING (file_id)"
+        columns += ", listing_titles.title"
+    if web_version >= SCHEMA_VERSION:
+        table += " JOIN listing_details USING (file_id)"
+        columns += ", listing_details.posted, listing_details.aircraft"
+    if expression:
+        table += " JOIN listing_search ON listing_search.rowid = listings.file_id"
+        predicates.append("listing_search MATCH ?")
+        parameters.append(expression)
+        if filters.sort == "relevance":
+            order.insert(0, "listing_search.rank")
+    if filters.sort in SORT_COLUMNS:
+        order.insert(0, SORT_COLUMNS[filters.sort])
+    if file_id is not None:
+        predicates.append("listings.file_id = ?")
+        parameters.append(int(file_id))
+    if filters.category.strip():
+        predicates.append("listings.category = ?")
+        parameters.append(filters.category.strip())
+    if filters.aircraft.strip():
+        table += " JOIN listing_aircraft USING (file_id)"
+        predicates.append("listing_aircraft.aircraft = ?")
+        parameters.append(aircraft_name(filters.aircraft))
+    if filters.posted_from:
+        predicates.append("listing_details.posted >= ?")
+        parameters.append(filters.posted_from)
+    if filters.posted_to:
+        predicates.append("listing_details.posted <= ?")
+        parameters.append(filters.posted_to)
+
+    where = "WHERE " + " AND ".join(predicates) if predicates else ""
+    matches = database.execute(f"SELECT COUNT(*) FROM {table} {where}", parameters).fetchone()[0]
+    rows = database.execute(
+        f"SELECT {columns} FROM {table} {where} ORDER BY {', '.join(order)} LIMIT ? OFFSET ?",
+        (*parameters, filters.limit, filters.offset),
+    ).fetchall()
+    return matches, rows
+
+
+def next_offset(filters: WebDirectoryFilters, matches: int) -> int | None:
+    following = filters.offset + filters.limit
+    return following if following < matches and following <= MAX_OFFSET else None
+
+
 class DirectoryIndex:
     def __init__(self, path: Path):
         self.path = path
@@ -165,7 +289,7 @@ class DirectoryIndex:
             return {}
         file_ids = tuple(int(item.file_id) for item in result.listings)
         with self._open() as database:
-            if database is None or database.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+            if database is None or database.execute("PRAGMA user_version").fetchone()[0] < TITLE_SCHEMA_VERSION:
                 return {}
             if read_coverage(database).revision != result.coverage.revision:
                 return {}
@@ -190,51 +314,66 @@ class DirectoryIndex:
             return DirectoryLookupResult(coverage=coverage, listing=public_listing(row) if row else None)
 
     def search(self, query: str = "", category: str = "", limit: int = 10, offset: int = 0) -> DirectoryResult:
-        if len(query) > MAX_QUERY_LENGTH or len(category) > MAX_CATEGORY_LENGTH:
-            raise ValueError("Directory search text exceeds the supported length.")
-        if not 1 <= limit <= MAX_PAGE_SIZE or not 0 <= offset <= MAX_OFFSET:
-            raise ValueError("Invalid directory page bounds.")
-        query = query.strip()
-        category = category.strip()
-        expression = search_expression(query)
+        filters = WebDirectoryFilters(query=query, category=category, limit=limit, offset=offset)
         with self._open() as database:
             if database is None:
                 return DirectoryResult(coverage=DirectoryCoverage(), matching_listings=0, listings=[])
-            coverage = read_coverage(database)
-            if query and not expression:
-                return DirectoryResult(coverage=coverage, matching_listings=0, listings=[])
-
-            table = "listings"
-            predicates = []
-            parameters = []
-            order = "listings.file_id DESC"
-            if expression:
-                table += " JOIN listing_search ON listing_search.rowid = listings.file_id"
-                predicates.append("listing_search MATCH ?")
-                parameters.append(expression)
-                order = "listing_search.rank, " + order
-            if category:
-                predicates.append("listings.category = ?")
-                parameters.append(category)
-            where = "WHERE " + " AND ".join(predicates) if predicates else ""
-            matches = database.execute(f"SELECT COUNT(*) FROM {table} {where}", parameters).fetchone()[0]
-            rows = database.execute(
-                "SELECT listings.file_id, listings.category, listings.evidence, listings.last_seen "
-                f"FROM {table} {where} ORDER BY {order} LIMIT ? OFFSET ?",
-                (*parameters, limit, offset),
-            )
-            following = offset + limit
+            matches, rows = query_page(database, filters)
             return DirectoryResult(
-                coverage=coverage,
+                coverage=read_coverage(database),
                 matching_listings=matches,
-                next_offset=following if following < matches and following <= MAX_OFFSET else None,
+                next_offset=next_offset(filters, matches),
                 listings=[public_listing(row) for row in rows],
             )
 
+    def search_web(self, filters: WebDirectoryFilters, *, file_id: str | None = None) -> WebDirectoryResult:
+        if file_id is not None and not FILE_ID.fullmatch(file_id):
+            raise ValueError("Invalid DCS file ID.")
+        for value in (filters.posted_from, filters.posted_to):
+            if value:
+                iso_date(value, field="posted")
+        if filters.posted_from and filters.posted_to and filters.posted_from > filters.posted_to:
+            raise ValueError("The start date must not follow the end date.")
 
-def iso_date(value: str) -> str:
+        with self._open() as database:
+            if database is None:
+                raise DirectoryUnavailable("Directory snapshot is not ready.")
+            version = database.execute("PRAGMA user_version").fetchone()[0]
+            filter_metadata_available = version >= SCHEMA_VERSION
+            aircraft_options = []
+            if filter_metadata_available:
+                aircraft_options = [
+                    row[0] for row in database.execute("SELECT DISTINCT aircraft FROM listing_aircraft ORDER BY aircraft")
+                ]
+                tag = aircraft_name(filters.aircraft)
+                if tag and tag.casefold() not in {option.casefold() for option in aircraft_options}:
+                    raise ValueError("Unknown aircraft filter.")
+            elif filters.aircraft.strip() or filters.posted_from or filters.posted_to or filters.sort in {
+                "newest", "oldest", "aircraft"
+            }:
+                raise DirectoryUnavailable("Date and aircraft filters are not ready.")
+            matches, rows = query_page(database, filters, file_id=file_id, web_version=version)
+            return WebDirectoryResult(
+                coverage=read_coverage(database),
+                matching_listings=matches,
+                next_offset=next_offset(filters, matches),
+                listings=[
+                    WebDirectoryListing(
+                        **public_listing(row).model_dump(),
+                        title=row["title"] if version >= TITLE_SCHEMA_VERSION else None,
+                        posted=row["posted"] if filter_metadata_available else None,
+                        aircraft=row["aircraft"] if filter_metadata_available else None,
+                    )
+                    for row in rows
+                ],
+                aircraft_options=aircraft_options,
+                filter_metadata_available=filter_metadata_available,
+            )
+
+
+def iso_date(value: str, *, field: str = "evidence") -> str:
     if date.fromisoformat(value).isoformat() != value:
-        raise ValueError("Expected a directory evidence date in YYYY-MM-DD format.")
+        raise ValueError(f"Expected a directory {field} date in YYYY-MM-DD format.")
     return value
 
 
@@ -243,11 +382,14 @@ def validate_snapshot(path: Path, *, allow_previous: bool = False) -> DirectoryC
         if database.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID:
             raise ValueError("Unexpected directory snapshot application ID.")
         version = database.execute("PRAGMA user_version").fetchone()[0]
-        if version != SCHEMA_VERSION and not (allow_previous and version == 1):
+        if version != SCHEMA_VERSION and not (allow_previous and version in {1, TITLE_SCHEMA_VERSION}):
             raise ValueError("Unsupported directory snapshot schema version.")
         expected_columns = dict(DIRECTORY_TABLE_COLUMNS)
-        if version == SCHEMA_VERSION:
+        if version >= TITLE_SCHEMA_VERSION:
             expected_columns["listing_titles"] = ("file_id", "title")
+        if version == SCHEMA_VERSION:
+            expected_columns["listing_details"] = ("file_id", "posted", "aircraft")
+            expected_columns["listing_aircraft"] = ("aircraft", "file_id")
         schema = {
             (row["type"], row["name"])
             for row in database.execute("SELECT type, name FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'")
@@ -277,7 +419,7 @@ def validate_snapshot(path: Path, *, allow_previous: bool = False) -> DirectoryC
             "SELECT file_id FROM listings EXCEPT SELECT rowid FROM listing_search LIMIT 1"
         ).fetchone():
             raise ValueError("Directory search index does not match its listings.")
-        if version == SCHEMA_VERSION and database.execute(
+        if version >= TITLE_SCHEMA_VERSION and database.execute(
             "SELECT 1 FROM listing_titles AS names LEFT JOIN listings AS items USING (file_id) "
             "WHERE items.file_id IS NULL OR length(names.title) NOT BETWEEN 1 AND ? LIMIT 1",
             (MAX_LISTING_TITLE_LENGTH,),
@@ -291,7 +433,29 @@ def validate_snapshot(path: Path, *, allow_previous: bool = False) -> DirectoryC
             ):
                 raise ValueError("Invalid directory listing fields.")
             iso_date(last_seen)
+        if version == SCHEMA_VERSION:
+            validate_web_metadata(database, count)
         return coverage
+
+
+def validate_web_metadata(database: sqlite3.Connection, count: int) -> None:
+    details_count = database.execute("SELECT COUNT(*) FROM listing_details").fetchone()[0]
+    if details_count != count or database.execute(
+        "SELECT file_id FROM listings EXCEPT SELECT file_id FROM listing_details LIMIT 1"
+    ).fetchone():
+        raise ValueError("Directory metadata does not match its listings.")
+    expected_aircraft = set()
+    for file_id, posted, aircraft in database.execute("SELECT file_id, posted, aircraft FROM listing_details"):
+        if posted is not None:
+            iso_date(posted, field="posted")
+        if aircraft is not None:
+            tags = aircraft_tags(aircraft)
+            if not tags or " / ".join(tags) != aircraft or any(len(tag) > MAX_AIRCRAFT_LENGTH for tag in tags):
+                raise ValueError("Invalid directory aircraft tags.")
+            expected_aircraft.update((tag, file_id) for tag in tags)
+    actual_aircraft = {tuple(row) for row in database.execute("SELECT aircraft, file_id FROM listing_aircraft")}
+    if actual_aircraft != expected_aircraft:
+        raise ValueError("Directory aircraft filters do not match their listing metadata.")
 
 
 def build_snapshot(master: Path, output: Path) -> DirectoryCoverage:
@@ -310,8 +474,8 @@ def build_snapshot(master: Path, output: Path) -> DirectoryCoverage:
             digest = hashlib.sha256(f"directory-v{SCHEMA_VERSION}\n".encode())
             count = 0
             latest = ""
-            for file_id, title, category, aircraft, map_name, evidence, last_seen in source.execute(
-                "SELECT file_id, title, category, aircraft, map_name, evidence, last_seen "
+            for file_id, title, category, aircraft, map_name, evidence, last_seen, posted in source.execute(
+                "SELECT file_id, title, category, aircraft, map_name, evidence, last_seen, posted "
                 "FROM listings ORDER BY CAST(file_id AS INTEGER), file_id"
             ):
                 if not FILE_ID.fullmatch(file_id):
@@ -319,9 +483,14 @@ def build_snapshot(master: Path, output: Path) -> DirectoryCoverage:
                 category = CATEGORIES.get(category.strip().casefold(), "Other")
                 evidence = EVIDENCE.get(evidence, "Previously indexed")
                 last_seen = iso_date(last_seen)
+                posted = iso_date(posted, field="posted") if posted else None
                 record = (int(file_id), category, evidence, last_seen)
                 terms = (int(file_id), title, category, aircraft, map_name)
+                tags = aircraft_tags(aircraft or "")
+                aircraft_display = " / ".join(tags) or None
                 destination.execute("INSERT INTO listings VALUES (?, ?, ?, ?)", record)
+                destination.execute("INSERT INTO listing_details VALUES (?, ?, ?)", (int(file_id), posted, aircraft_display))
+                destination.executemany("INSERT INTO listing_aircraft VALUES (?, ?)", ((tag, int(file_id)) for tag in tags))
                 display_title = " ".join(title.split())
                 if display_title and display_title != f"DCS User Files #{file_id}":
                     destination.execute(
@@ -332,7 +501,7 @@ def build_snapshot(master: Path, output: Path) -> DirectoryCoverage:
                     "INSERT INTO listing_search(rowid, title, category, aircraft, map_name) VALUES (?, ?, ?, ?, ?)",
                     terms,
                 )
-                serialized = json.dumps((*record, *terms[1:]), ensure_ascii=False, separators=(",", ":"))
+                serialized = json.dumps((*record, *terms[1:], posted, tags), ensure_ascii=False, separators=(",", ":"))
                 digest.update(f"{serialized}\n".encode())
                 count += 1
                 latest = max(latest, last_seen)

@@ -6,10 +6,9 @@ from pathlib import Path
 
 import anyio
 from mcp.server.transport_security import TransportSecuritySettings
-from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse
 
-from directory_index import CATEGORIES, MAX_OFFSET, DirectoryIndex, DirectoryResult, DirectoryUnavailable
+from directory_index import CATEGORIES, DirectoryIndex, DirectoryUnavailable, WebDirectoryFilters
 from server import VERSION, build_server
 
 
@@ -22,37 +21,10 @@ listing_reference = re.compile(
 )
 
 
-class WebDirectoryFilters(BaseModel):
-    query: str = Field(default="", max_length=160)
-    category: str = Field(default="", max_length=60)
-    offset: int = Field(default=0, ge=0, le=MAX_OFFSET)
-    limit: int = Field(default=25, ge=1, le=25)
-
-
-def search_web_directory(filters: WebDirectoryFilters) -> DirectoryResult:
-    reference = listing_reference.fullmatch(filters.query.strip())
-    if not reference:
-        return directory.search(filters.query, filters.category, filters.limit, filters.offset)
-    result = directory.lookup(reference[1])
-    item = result.listing
-    if item and filters.category and item.category.casefold() != filters.category.strip().casefold():
-        item = None
-    return DirectoryResult(
-        coverage=result.coverage,
-        matching_listings=int(item is not None),
-        listings=[item] if item and not filters.offset else [],
-    )
-
-
 def web_directory_payload(filters: WebDirectoryFilters) -> dict:
-    result = search_web_directory(filters)
-    if not result.coverage.indexed_listings:
-        raise DirectoryUnavailable("Directory snapshot is not ready")
-    titles = directory.listing_titles(result)
-    payload = result.model_dump(mode="json")
-    for listing in payload["listings"]:
-        listing["title"] = titles.get(listing["file_id"])
-    return {**payload, "categories": sorted(CATEGORIES.values())}
+    reference = listing_reference.fullmatch(filters.query.strip())
+    result = directory.search_web(filters, file_id=reference[1] if reference else None)
+    return {**result.model_dump(mode="json"), "categories": sorted(CATEGORIES.values())}
 
 
 @server.custom_route("/healthz", methods=["GET"])
