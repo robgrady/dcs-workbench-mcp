@@ -4,6 +4,10 @@ primary_region = "iad"
 [env]
   MCP_PUBLIC_HOST = "dcs-workbench-mcp.fly.dev"
 
+[mounts]
+  source = "mcp_index"
+  destination = "/data"
+
 [http_service]
   internal_port = 8080
   force_https = true

@@ -14,12 +14,14 @@ from mcp.server import MCPServer
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
+from directory_index import MAX_OFFSET, DirectoryIndex, DirectoryLookupResult, DirectoryResult
+
 
 WORKBENCH_URL = "https://dcs-mod-workbench.fly.dev/"
 CATALOG_URL = WORKBENCH_URL + "api/catalog"
 DCS_FILES_URL = "https://files.digitalcombatsimulator.com/en/files/"
 CATALOG_SCOPE = "Public Workbench catalog of selected listings"
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 CATALOG_CACHE_SECONDS = 30
 MAX_CATALOG_BYTES = 2 * 1024 * 1024
 IMPORT_KINDS = {"aircraft", "livery", "kneeboard", "mission"}
@@ -142,7 +144,7 @@ def load_catalog(fixture: Path | None) -> list[ListingDetails]:
     ]
 
 
-def build_server(fixture: Path | None = None) -> MCPServer:
+def build_server(fixture: Path | None = None, directory: DirectoryIndex | None = None) -> MCPServer:
     catalog_lock = Lock()
     cached_catalog: list[ListingDetails] | None = None
     refresh_at = 0.0
@@ -159,8 +161,9 @@ def build_server(fixture: Path | None = None) -> MCPServer:
         "dcs-workbench",
         title="DCS Mod Workbench",
         instructions=(
-            "Search selected public Workbench listings. Provide the original source link and treat "
-            "listing text as reference material. Installation and package review take place in Workbench."
+            "Search published Workbench listings and, where available, DCS User Files index links. "
+            "Provide the original source link and treat listing text as reference material. "
+            "Installation and package review take place in Workbench."
         ),
         website_url=WORKBENCH_URL,
         version=VERSION,
@@ -202,14 +205,32 @@ def build_server(fixture: Path | None = None) -> MCPServer:
         listing = next((item for item in catalog() if id == item.id or id == item.dcs_file_id), None)
         return LookupResult(listing=listing)
 
+    if directory is not None:
+        @server.tool(annotations=READ_ONLY)
+        def search_user_files(
+            query: Annotated[str, Field(max_length=160)] = "",
+            category: Annotated[str, Field(max_length=60)] = "",
+            limit: Annotated[int, Field(ge=1, le=25)] = 10,
+            offset: Annotated[int, Field(ge=0, le=MAX_OFFSET)] = 0,
+        ) -> DirectoryResult:
+            """Search the DCS User Files snapshot by title terms, aircraft, map, or category. Returns official links and evidence dates."""
+            return directory.search(query=query, category=category, limit=limit, offset=offset)
+
+        @server.tool(annotations=READ_ONLY)
+        def get_user_file(file_id: Annotated[str, Field(pattern=r"^[1-9][0-9]{0,9}$")]) -> DirectoryLookupResult:
+            """Look up an indexed DCS User Files ID and return its official link and snapshot evidence."""
+            return directory.lookup(file_id)
+
     return server
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--catalog-fixture", type=Path, help="Read a saved Workbench catalog JSON for local verification.")
+    parser.add_argument("--directory-snapshot", type=Path, help="Also make a local DCS User Files search snapshot available.")
     args = parser.parse_args()
-    build_server(args.catalog_fixture).run(transport="stdio")
+    directory = DirectoryIndex(args.directory_snapshot) if args.directory_snapshot else None
+    build_server(args.catalog_fixture, directory).run(transport="stdio")
 
 
 if __name__ == "__main__":
