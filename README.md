@@ -19,7 +19,7 @@ codex mcp add dcs-workbench --url https://dcs-workbench-mcp.fly.dev/mcp
 
 Results link to the original publisher or Eagle Dynamics listing. The connector reads the [public Workbench catalog](https://dcs-mod-workbench.fly.dev/api/catalog). Users review and apply packages in the Workbench Windows companion.
 
-The broader directory search uses a local snapshot of the master index. Historical records can describe listings that have since changed or been removed. Search results provide source links and evidence dates. The [directory status](https://dcs-workbench-mcp.fly.dev/directory-status) reports snapshot coverage. Workbench's website uses the read-only `/directory-search` endpoint for its directory view.
+The broader directory search uses a local snapshot of the master index. Historical records can describe listings that have since changed or been removed. Search results provide source links and evidence dates. The [directory status](https://dcs-workbench-mcp.fly.dev/directory-status) reports snapshot coverage. Workbench's website uses the read-only `/directory-search` endpoint and shows the indexed listing title when available.
 
 ## Run locally
 

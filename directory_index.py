@@ -18,7 +18,8 @@ from pydantic import BaseModel
 
 DCS_FILES_URL = "https://files.digitalcombatsimulator.com/en/files/"
 APPLICATION_ID = 0x44534357
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+MAX_LISTING_TITLE_LENGTH = 320
 MAX_QUERY_LENGTH = 160
 MAX_CATEGORY_LENGTH = 60
 MAX_TERMS = 24
@@ -44,10 +45,8 @@ DIRECTORY_TABLE_COLUMNS = {
     "coverage": ("id", "indexed_listings", "latest_snapshot", "revision"),
     "listing_search": ("title", "category", "aircraft", "map_name"),
 }
-DIRECTORY_TABLES = {*DIRECTORY_TABLE_COLUMNS, *(
-    f"listing_search_{suffix}" for suffix in ("data", "idx", "docsize", "config")
-)}
-SCHEMA = """
+FTS_TABLES = {f"listing_search_{suffix}" for suffix in ("data", "idx", "docsize", "config")}
+SCHEMA = f"""
     CREATE TABLE listings(
         file_id INTEGER PRIMARY KEY CHECK(file_id BETWEEN 1 AND 9999999999),
         category TEXT NOT NULL COLLATE NOCASE,
@@ -59,6 +58,10 @@ SCHEMA = """
         indexed_listings INTEGER NOT NULL CHECK(indexed_listings > 0),
         latest_snapshot TEXT NOT NULL,
         revision TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE listing_titles(
+        file_id INTEGER PRIMARY KEY REFERENCES listings(file_id),
+        title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND {MAX_LISTING_TITLE_LENGTH})
     ) STRICT;
     CREATE VIRTUAL TABLE listing_search USING fts5(title, category, aircraft, map_name, content='');
 """
@@ -157,6 +160,23 @@ class DirectoryIndex:
         with self._open() as database:
             return read_coverage(database) if database is not None else DirectoryCoverage()
 
+    def listing_titles(self, result: DirectoryResult) -> dict[str, str]:
+        if not result.listings:
+            return {}
+        file_ids = tuple(int(item.file_id) for item in result.listings)
+        with self._open() as database:
+            if database is None or database.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+                return {}
+            if read_coverage(database).revision != result.coverage.revision:
+                return {}
+            placeholders = ",".join("?" for _ in file_ids)
+            return {
+                str(file_id): title
+                for file_id, title in database.execute(
+                    f"SELECT file_id, title FROM listing_titles WHERE file_id IN ({placeholders})", file_ids
+                )
+            }
+
     def lookup(self, file_id: str) -> DirectoryLookupResult:
         with self._open() as database:
             if database is None:
@@ -218,19 +238,23 @@ def iso_date(value: str) -> str:
     return value
 
 
-def validate_snapshot(path: Path) -> DirectoryCoverage:
+def validate_snapshot(path: Path, *, allow_previous: bool = False) -> DirectoryCoverage:
     with open_snapshot(path) as database:
         if database.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID:
             raise ValueError("Unexpected directory snapshot application ID.")
-        if database.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+        version = database.execute("PRAGMA user_version").fetchone()[0]
+        if version != SCHEMA_VERSION and not (allow_previous and version == 1):
             raise ValueError("Unsupported directory snapshot schema version.")
+        expected_columns = dict(DIRECTORY_TABLE_COLUMNS)
+        if version == SCHEMA_VERSION:
+            expected_columns["listing_titles"] = ("file_id", "title")
         schema = {
             (row["type"], row["name"])
             for row in database.execute("SELECT type, name FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'")
         }
-        if schema != {("table", name) for name in DIRECTORY_TABLES}:
+        if schema != {("table", name) for name in {*expected_columns, *FTS_TABLES}}:
             raise ValueError("Unexpected tables, indexes, views, or triggers in directory snapshot.")
-        for table, columns in DIRECTORY_TABLE_COLUMNS.items():
+        for table, columns in expected_columns.items():
             actual = tuple(column["name"] for column in database.execute(f"PRAGMA table_info({table})"))
             if actual != columns:
                 raise ValueError(f"Unexpected columns in directory snapshot table {table}.")
@@ -253,6 +277,12 @@ def validate_snapshot(path: Path) -> DirectoryCoverage:
             "SELECT file_id FROM listings EXCEPT SELECT rowid FROM listing_search LIMIT 1"
         ).fetchone():
             raise ValueError("Directory search index does not match its listings.")
+        if version == SCHEMA_VERSION and database.execute(
+            "SELECT 1 FROM listing_titles AS names LEFT JOIN listings AS items USING (file_id) "
+            "WHERE items.file_id IS NULL OR length(names.title) NOT BETWEEN 1 AND ? LIMIT 1",
+            (MAX_LISTING_TITLE_LENGTH,),
+        ).fetchone():
+            raise ValueError("Unexpected directory listing title.")
         for file_id, category, evidence, last_seen in database.execute("SELECT * FROM listings"):
             if (
                 not FILE_ID.fullmatch(str(file_id))
@@ -292,6 +322,12 @@ def build_snapshot(master: Path, output: Path) -> DirectoryCoverage:
                 record = (int(file_id), category, evidence, last_seen)
                 terms = (int(file_id), title, category, aircraft, map_name)
                 destination.execute("INSERT INTO listings VALUES (?, ?, ?, ?)", record)
+                display_title = " ".join(title.split())
+                if display_title and display_title != f"DCS User Files #{file_id}":
+                    destination.execute(
+                        "INSERT INTO listing_titles VALUES (?, ?)",
+                        (int(file_id), display_title[:MAX_LISTING_TITLE_LENGTH]),
+                    )
                 destination.execute(
                     "INSERT INTO listing_search(rowid, title, category, aircraft, map_name) VALUES (?, ?, ?, ?, ?)",
                     terms,
@@ -323,7 +359,7 @@ def publish_snapshot(staged: Path, destination: Path) -> DirectoryCoverage:
         fcntl.flock(lock, fcntl.LOCK_EX)
         coverage = validate_snapshot(staged)
         if destination.exists():
-            current = validate_snapshot(destination)
+            current = validate_snapshot(destination, allow_previous=True)
             if coverage.revision == current.revision:
                 staged.unlink()
                 return current

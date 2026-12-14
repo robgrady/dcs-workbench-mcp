@@ -44,6 +44,17 @@ def search_web_directory(filters: WebDirectoryFilters) -> DirectoryResult:
     )
 
 
+def web_directory_payload(filters: WebDirectoryFilters) -> dict:
+    result = search_web_directory(filters)
+    if not result.coverage.indexed_listings:
+        raise DirectoryUnavailable("Directory snapshot is not ready")
+    titles = directory.listing_titles(result)
+    payload = result.model_dump(mode="json")
+    for listing in payload["listings"]:
+        listing["title"] = titles.get(listing["file_id"])
+    return {**payload, "categories": sorted(CATEGORIES.values())}
+
+
 @server.custom_route("/healthz", methods=["GET"])
 async def health(_request):
     return JSONResponse({"status": "ok", "version": VERSION, "revision": revision})
@@ -59,14 +70,12 @@ async def directory_status(_request):
 async def directory_search(request):
     try:
         filters = WebDirectoryFilters.model_validate(dict(request.query_params))
-        result = await anyio.to_thread.run_sync(search_web_directory, filters)
-        if not result.coverage.indexed_listings:
-            raise DirectoryUnavailable("Directory snapshot is not ready")
+        payload = await anyio.to_thread.run_sync(web_directory_payload, filters)
     except ValueError:
         return JSONResponse({"error": "Check your search filters and try again."}, status_code=400)
     except DirectoryUnavailable:
         return JSONResponse({"error": "DCS User Files search is temporarily unavailable."}, status_code=503)
-    return JSONResponse({**result.model_dump(mode="json"), "categories": sorted(CATEGORIES.values())})
+    return JSONResponse(payload)
 
 
 app = server.streamable_http_app(
